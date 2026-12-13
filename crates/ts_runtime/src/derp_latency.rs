@@ -55,6 +55,11 @@ impl Message<ts_kv_store_kameo::Message<kv::Notification>> for DerpLatencyMeasur
             _ => {}
         }
 
+        if self.env.home_derp_region.is_some() {
+            tracing::trace!("home derp region is fixed, skipping measurement");
+            return;
+        }
+
         tracing::trace!("new derp map: beginning measurement");
 
         let derp_map: ts_control::DerpMap = self.env.kv_store().DerpMap.with_iter(KV_OWNER, |it| {
