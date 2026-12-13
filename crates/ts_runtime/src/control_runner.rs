@@ -1,5 +1,8 @@
-use core::net::{Ipv4Addr, Ipv6Addr};
-use std::sync::Arc;
+use core::{
+    net::{Ipv4Addr, Ipv6Addr},
+    time::Duration,
+};
+use std::{path::PathBuf, sync::Arc};
 
 use futures::StreamExt;
 use kameo::{
@@ -11,8 +14,9 @@ use kameo::{
 };
 use ts_control::{
     ControlDialer, DialPlan, Endpoint, Error as ControlError, Node, RegistrationError, StateUpdate,
-    client::{HttpConn, handle_ping, map_stream, send_map_request},
+    client::{HttpConn, handle_ping, map_stream_raw, parse_map_response, send_map_request},
 };
+use ts_keys::NodePublicKey;
 
 use crate::{
     Task,
@@ -85,6 +89,9 @@ pub struct Params {
 
     /// The [`Env`] for this actor.
     pub(crate) env: Env,
+
+    /// File that remembers the last full netmap, if any.
+    pub(crate) netmap_cache: Option<PathBuf>,
 }
 
 pub(crate) const KV_OWNER: ts_kv_store::Owner = ts_kv_store::Owner("control");
@@ -104,33 +111,48 @@ struct AuthRequired(url::Url);
 
 struct RegisterResult(Result<HttpConn, RegistrationError>);
 
+/// The netmap remembered from an earlier run, used until control answers.
+struct CachedState(StateUpdate);
+
+const DIAL_RETRY_DELAY: Duration = Duration::from_secs(1);
+
 impl kameo::Actor for ControlRunner {
     type Args = Params;
     type Error = ControlRunnerError;
 
     async fn on_start(params: Params, slf: ActorRef<Self>) -> Result<Self, Self::Error> {
-        let client = params
-            .env
-            .ask::<DialerActor, _>(
-                None,
-                DialNext {
-                    url: params.config.server_url.clone(),
-                },
-                true,
-            )
-            .await?;
+        if let Some(path) = &params.netmap_cache
+            && let Ok(json) = tokio::fs::read(path).await
+        {
+            match cached_state(&json, &params.env.keys.node_keys.public) {
+                Some(update) => drop(slf.tell(CachedState(update)).await),
+                None => tracing::warn!("ignoring the remembered netmap"),
+            }
+        }
 
         Task::supervise_with(&slf, {
             let aref = slf.downgrade();
-            let client = client.clone();
             let params = params.clone();
 
             move || {
                 let aref = aref.clone();
-                let client = client.clone();
                 let params = params.clone();
 
                 async move {
+                    let client = loop {
+                        let dial = DialNext {
+                            url: params.config.server_url.clone(),
+                        };
+
+                        match params.env.ask::<DialerActor, _>(None, dial, true).await {
+                            Ok(client) => break client,
+                            Err(e) => {
+                                tracing::error!(error = ?e, "dialing control server");
+                                tokio::time::sleep(DIAL_RETRY_DELAY).await;
+                            }
+                        }
+                    };
+
                     let mut followup = None;
 
                     loop {
@@ -412,9 +434,58 @@ impl Message<RegisterResult> for ControlRunner {
             .await
             .unwrap();
 
-        let stream = map_stream(reader).map(Arc::new);
+        let cache = self.params.netmap_cache.clone();
+        let stream = map_stream_raw(reader).map(move |(update, json)| {
+            if let Some(path) = cache.as_ref().filter(|_| update.is_full()) {
+                tokio::spawn(remember(path.clone(), json));
+            }
+
+            Arc::new(update)
+        });
 
         ctx.actor_ref().attach_stream(stream.boxed(), (), ());
+    }
+}
+
+impl Message<CachedState> for ControlRunner {
+    type Reply = ();
+
+    async fn handle(&mut self, msg: CachedState, _ctx: &mut Context<Self, Self::Reply>) {
+        if self.self_node.is_none() {
+            tracing::debug!("starting from the remembered netmap");
+            self.apply(Arc::new(msg.0)).await;
+        }
+    }
+}
+
+/// Turn a netmap response remembered from an earlier run into the state to start from.
+///
+/// Only a full netmap for the node with `node_key` is used, and without the parts that only
+/// made sense in the session it came from.
+fn cached_state(json: &[u8], node_key: &NodePublicKey) -> Option<StateUpdate> {
+    let mut update = parse_map_response(json)?;
+
+    if !update.is_full() || update.node.as_ref()?.node_key != *node_key {
+        return None;
+    }
+
+    update.ping = None;
+    update.dial_plan = None;
+    update.pop_browser_url = None;
+
+    Some(update)
+}
+
+async fn remember(path: PathBuf, json: Vec<u8>) {
+    let partial = path.with_extension("partial");
+
+    let written = async {
+        tokio::fs::write(&partial, json).await?;
+        tokio::fs::rename(&partial, &path).await
+    };
+
+    if let Err(e) = written.await {
+        tracing::warn!(error = %e, "remembering the netmap");
     }
 }
 
@@ -468,6 +539,13 @@ impl Message<StreamMessage<Arc<StateUpdate>, (), ()>> for ControlRunner {
             tracing::trace!(new_dial_plan = ?dial_plan);
         }
 
+        self.apply(msg).await;
+    }
+}
+
+impl ControlRunner {
+    /// Take a netmap update into this actor's state and pass it on to the rest of the runtime.
+    async fn apply(&mut self, msg: Arc<StateUpdate>) {
         if let Some(node) = msg.node.as_ref() {
             self.self_node = Some(node.clone());
         }

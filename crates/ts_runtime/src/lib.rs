@@ -56,6 +56,8 @@ pub struct Config {
     pub keys: ts_keys::NodeState,
     /// The DERP region to use as the home region instead of the one with the lowest latency.
     pub home_derp_region: Option<core::num::NonZeroU32>,
+    /// File that remembers the last full netmap, to start from before control answers.
+    pub netmap_cache: Option<std::path::PathBuf>,
 }
 
 impl kameo::Actor for Runtime {
@@ -141,6 +143,7 @@ impl kameo::Actor for Runtime {
                 config: config.control_config,
                 auth_key: config.auth_key,
                 env: env.clone(),
+                netmap_cache: config.netmap_cache,
             },
         )
         .spawn()

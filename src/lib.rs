@@ -207,6 +207,7 @@ impl Device {
             auth_key,
             keys,
             home_derp_region: config.home_derp_region,
+            netmap_cache: config.netmap_cache_file.clone(),
         });
 
         rt.wait_for_startup_result()

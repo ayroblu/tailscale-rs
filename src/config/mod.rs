@@ -56,6 +56,14 @@ pub struct Config {
     /// a node that mostly talks to one peer can avoid a lost first reply after each start by
     /// fixing its home region to that peer's home region.
     pub home_derp_region: Option<core::num::NonZeroU32>,
+
+    /// A file in which to remember the netmap between runs.
+    ///
+    /// If set, the node starts from the netmap it last received from the control server, so it
+    /// can reach peers before the control server has answered, and then updates it once the
+    /// control server does. A remembered netmap for another node key is ignored. The file holds
+    /// no private keys.
+    pub netmap_cache_file: Option<std::path::PathBuf>,
 }
 
 impl Config {
@@ -209,6 +217,7 @@ impl Default for Config {
             requested_tags: vec![],
             ephemeral: false,
             home_derp_region: None,
+            netmap_cache_file: None,
         }
     }
 }

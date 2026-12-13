@@ -1,11 +1,10 @@
 use alloc::collections::BTreeMap;
 
 use bytes::Bytes;
-use futures_util::Stream;
+use futures_util::{Stream, StreamExt};
 use tokio::io::{AsyncRead, AsyncReadExt};
 use ts_control_serde::{MapRequest, MapResponse, PingRequest};
 use ts_http_util::{BytesBody, ClientExt, Http2, ResponseExt};
-use ts_packet::PacketMut;
 use ts_packetfilter as pf;
 use ts_packetfilter_state as pf_state;
 use url::Url;
@@ -102,8 +101,26 @@ pub struct StateUpdate {
     pub dial_plan: Option<DialPlan>,
 }
 
+impl StateUpdate {
+    /// Report whether this update carries the whole netmap (self node, every peer and the
+    /// derp map) rather than a change to an earlier one.
+    pub fn is_full(&self) -> bool {
+        self.node.is_some()
+            && self.derp.is_some()
+            && matches!(self.peer_update, Some(PeerUpdate::Full(_)))
+    }
+}
+
 /// Read a stream of netmap responses from `reader`, converting them into `StateUpdate`s.
 pub fn map_stream(reader: impl AsyncRead + Unpin) -> impl Stream<Item = StateUpdate> {
+    map_stream_raw(reader).map(|(update, _)| update)
+}
+
+/// Like [`map_stream`], but each update comes with the serialized netmap response it was
+/// parsed from, which [`parse_map_response`] turns back into the same update.
+pub fn map_stream_raw(
+    reader: impl AsyncRead + Unpin,
+) -> impl Stream<Item = (StateUpdate, Vec<u8>)> {
     futures_util::stream::unfold(reader, async |mut reader| {
         let msg_len = reader
             .read_u32_le()
@@ -113,111 +130,115 @@ pub fn map_stream(reader: impl AsyncRead + Unpin) -> impl Stream<Item = StateUpd
             })
             .ok()?;
 
-        let mut buf = PacketMut::new(msg_len as usize);
+        let mut buf = vec![0; msg_len as usize];
         tracing::trace!(?msg_len, "reading netmap");
 
         reader
-            .read_exact(buf.as_mut())
+            .read_exact(&mut buf)
             .await
             .inspect_err(|e| {
                 tracing::error!(error = %e, "could not read netmap");
             })
             .ok()?;
 
-        let map_response: MapResponse = serde_json::from_slice(buf.as_ref())
-            .inspect_err(|e| {
-                tracing::error!(error = %e, "deserializing netmap");
-            })
-            .ok()?;
+        let update = parse_map_response(&buf)?;
 
-        tracing::trace!(?msg_len, ?map_response);
+        Some(((update, buf), reader))
+    })
+}
 
-        let packetfilter = packet_filter(&map_response);
+/// Parse one serialized netmap response into a [`StateUpdate`].
+pub fn parse_map_response(json: &[u8]) -> Option<StateUpdate> {
+    let map_response: MapResponse = serde_json::from_slice(json)
+        .inspect_err(|e| {
+            tracing::error!(error = %e, "deserializing netmap");
+        })
+        .ok()?;
 
-        fn nonempty<T>(x: &Option<Vec<T>>) -> bool {
-            x.as_ref().is_some_and(|x| !x.is_empty())
+    tracing::trace!(msg_len = json.len(), ?map_response);
+
+    let packetfilter = packet_filter(&map_response);
+
+    fn nonempty<T>(x: &Option<Vec<T>>) -> bool {
+        x.as_ref().is_some_and(|x| !x.is_empty())
+    }
+
+    let peer_update = if let Some(full_map) = map_response.peers {
+        Some(PeerUpdate::Full(full_map.iter().map(Into::into).collect()))
+    } else if nonempty(&map_response.peers_removed)
+        || nonempty(&map_response.peers_changed)
+        || !map_response.peer_seen_change.is_empty()
+        || !map_response.online_change.is_empty()
+        || nonempty(&map_response.peers_changed_patch)
+    {
+        let mut updates: BTreeMap<NodeId, crate::NodeUpdate> = BTreeMap::new();
+        for (id, seen) in map_response.peer_seen_change {
+            let status = if seen {
+                // Not online, and no timestamp provided by control, so we have to estimate.
+                NodeStatus::new(Some(false), None)
+            } else {
+                // We don't know whether the node is online or offline from this field.
+                NodeStatus::Unknown
+            };
+            updates
+                .entry(id)
+                .and_modify(|u| u.status = status)
+                .or_insert(crate::NodeUpdate {
+                    id,
+                    status,
+                    ..Default::default()
+                });
         }
 
-        let peer_update = if let Some(full_map) = map_response.peers {
-            Some(PeerUpdate::Full(full_map.iter().map(Into::into).collect()))
-        } else if nonempty(&map_response.peers_removed)
-            || nonempty(&map_response.peers_changed)
-            || !map_response.peer_seen_change.is_empty()
-            || !map_response.online_change.is_empty()
-            || nonempty(&map_response.peers_changed_patch)
-        {
-            let mut updates: BTreeMap<NodeId, crate::NodeUpdate> = BTreeMap::new();
-            for (id, seen) in map_response.peer_seen_change {
-                let status = if seen {
-                    // Not online, and no timestamp provided by control, so we have to estimate.
-                    NodeStatus::new(Some(false), None)
-                } else {
-                    // We don't know whether the node is online or offline from this field.
-                    NodeStatus::Unknown
-                };
-                updates
-                    .entry(id)
-                    .and_modify(|u| u.status = status)
-                    .or_insert(crate::NodeUpdate {
-                        id,
-                        status,
-                        ..Default::default()
-                    });
-            }
+        for (id, online) in map_response.online_change {
+            let status = NodeStatus::new(Some(online), None);
+            updates
+                .entry(id)
+                .and_modify(|u| u.status = status)
+                .or_insert(crate::NodeUpdate {
+                    id,
+                    status,
+                    ..Default::default()
+                });
+        }
 
-            for (id, online) in map_response.online_change {
-                let status = NodeStatus::new(Some(online), None);
-                updates
-                    .entry(id)
-                    .and_modify(|u| u.status = status)
-                    .or_insert(crate::NodeUpdate {
-                        id,
-                        status,
-                        ..Default::default()
-                    });
-            }
+        let mut patches = map_response
+            .peers_changed_patch
+            .unwrap_or_default()
+            .iter()
+            .map(|x| (x.node_id, crate::NodeUpdate::from(x)))
+            .collect();
+        updates.append(&mut patches);
 
-            let mut patches = map_response
-                .peers_changed_patch
+        Some(PeerUpdate::Delta {
+            patch: updates.values().cloned().collect(),
+            remove: map_response.peers_removed.unwrap_or_default(),
+            upsert: map_response
+                .peers_changed
                 .unwrap_or_default()
                 .iter()
-                .map(|x| (x.node_id, crate::NodeUpdate::from(x)))
-                .collect();
-            updates.append(&mut patches);
+                .map(Into::into)
+                .collect(),
+        })
+    } else {
+        None
+    };
 
-            Some(PeerUpdate::Delta {
-                patch: updates.values().cloned().collect(),
-                remove: map_response.peers_removed.unwrap_or_default(),
-                upsert: map_response
-                    .peers_changed
-                    .unwrap_or_default()
-                    .iter()
-                    .map(Into::into)
-                    .collect(),
-            })
-        } else {
-            None
-        };
-
-        Some((
-            StateUpdate {
-                peer_update,
-                node: map_response.node.as_ref().map(Into::into),
-                derp: map_response
-                    .derp_map
-                    .as_ref()
-                    .map(|x| crate::convert_derp_map(x).collect()),
-                ping: map_response.ping_request,
-                packetfilter,
-                pop_browser_url: map_response.pop_browser_url.and_then(|u| {
-                    u.parse()
-                        .inspect_err(|e| tracing::error!(error = %e, "invalid pop browser url"))
-                        .ok()
-                }),
-                dial_plan: map_response.control_dial_plan.map(Into::into),
-            },
-            reader,
-        ))
+    Some(StateUpdate {
+        peer_update,
+        node: map_response.node.as_ref().map(Into::into),
+        derp: map_response
+            .derp_map
+            .as_ref()
+            .map(|x| crate::convert_derp_map(x).collect()),
+        ping: map_response.ping_request,
+        packetfilter,
+        pop_browser_url: map_response.pop_browser_url.and_then(|u| {
+            u.parse()
+                .inspect_err(|e| tracing::error!(error = %e, "invalid pop browser url"))
+                .ok()
+        }),
+        dial_plan: map_response.control_dial_plan.map(Into::into),
     })
 }
 

@@ -15,7 +15,10 @@ mod register;
 pub use connect::{
     CONTROL_PROTOCOL_VERSION, connect, fetch_control_key, read_challenge_packet, upgrade_ts2021,
 };
-pub use map_stream::{FilterUpdate, PeerUpdate, StateUpdate, map_stream, send_map_request};
+pub use map_stream::{
+    FilterUpdate, PeerUpdate, StateUpdate, map_stream, map_stream_raw, parse_map_response,
+    send_map_request,
+};
 pub use ping::handle_ping;
 pub use register::{RegistrationError, register};
 
