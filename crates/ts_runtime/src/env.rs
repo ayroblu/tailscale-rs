@@ -28,17 +28,21 @@ pub struct Env {
 
     pub keys: Arc<ts_keys::NodeState>,
 
+    /// The home DERP region fixed by configuration, if any.
+    pub home_derp_region: Option<ts_derp::RegionId>,
+
     notifier: ts_kv_store_kameo::Notifier<kv::KvStore>,
 }
 
 impl Env {
-    pub fn new(keys: ts_keys::NodeState) -> Self {
+    pub fn new(keys: ts_keys::NodeState, home_derp_region: Option<ts_derp::RegionId>) -> Self {
         let notifier = ts_kv_store_kameo::Notifier::new();
         Self {
             bus: RetainedBus::spawn_default(),
             scheduler: Scheduler::spawn_default(),
             registry: Registry::spawn_default(),
             keys: Arc::new(keys),
+            home_derp_region,
             notifier,
         }
     }

@@ -309,10 +309,11 @@ impl ControlRunner {
             mrb = mrb.hostname(hostname);
         }
 
-        let store = self.params.env.kv_store();
-        if let Some(id) = derp_latency::preferred_region(store, KV_OWNER) {
+        if let Some(id) = derp_latency::preferred_region(&self.params.env, KV_OWNER) {
             mrb = mrb.preferred_derp(id);
         }
+
+        let store = self.params.env.kv_store();
 
         if !store.DerpLatency.is_empty() {
             mrb = store.DerpLatency.with_iter(KV_OWNER, |latencies| {

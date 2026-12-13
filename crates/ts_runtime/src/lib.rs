@@ -54,6 +54,8 @@ pub struct Config {
     pub auth_key: Option<String>,
     /// The keys to use.
     pub keys: ts_keys::NodeState,
+    /// The DERP region to use as the home region instead of the one with the lowest latency.
+    pub home_derp_region: Option<core::num::NonZeroU32>,
 }
 
 impl kameo::Actor for Runtime {
@@ -61,7 +63,7 @@ impl kameo::Actor for Runtime {
     type Args = Config;
 
     async fn on_start(config: Config, slf: ActorRef<Self>) -> Result<Self, Self::Error> {
-        let env = Env::new(config.keys);
+        let env = Env::new(config.keys, config.home_derp_region.map(ts_derp::RegionId));
 
         env.bus.link(&slf).await;
         env.scheduler.link(&slf).await;

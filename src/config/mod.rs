@@ -48,6 +48,14 @@ pub struct Config {
     ///
     /// [KB article on ephemeral nodes]: https://tailscale.com/docs/features/ephemeral-nodes
     pub ephemeral: bool,
+
+    /// The DERP region to use as this node's home region.
+    ///
+    /// If left blank, the home region is the one with the lowest measured latency, which can
+    /// change every time the node starts. Peers send to this node through its home region, so
+    /// a node that mostly talks to one peer can avoid a lost first reply after each start by
+    /// fixing its home region to that peer's home region.
+    pub home_derp_region: Option<core::num::NonZeroU32>,
 }
 
 impl Config {
@@ -182,6 +190,7 @@ impl Default for Config {
             requested_hostname: None,
             requested_tags: vec![],
             ephemeral: false,
+            home_derp_region: None,
         }
     }
 }

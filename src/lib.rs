@@ -206,6 +206,7 @@ impl Device {
             control_config: config.into(),
             auth_key,
             keys,
+            home_derp_region: config.home_derp_region,
         });
 
         rt.wait_for_startup_result()

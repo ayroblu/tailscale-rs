@@ -8,11 +8,14 @@ use crate::{Error, env::Env, kv};
 
 pub(crate) const KV_OWNER: ts_kv_store::Owner = ts_kv_store::Owner("derp_latency");
 
-/// The region with the lowest measured latency, if any.
-pub(crate) fn preferred_region(store: &kv::KvStore, owner: ts_kv_store::Owner) -> Option<RegionId> {
-    store.DerpLatency.with_iter(owner, |it| {
-        it.min_by(|(a_id, a), (b_id, b)| a.total_cmp(b).then(a_id.cmp(b_id)))
-            .map(|(id, _)| *id)
+/// The home region: the one fixed by configuration, otherwise the region with the lowest
+/// measured latency, if any.
+pub(crate) fn preferred_region(env: &Env, owner: ts_kv_store::Owner) -> Option<RegionId> {
+    env.home_derp_region.or_else(|| {
+        env.kv_store().DerpLatency.with_iter(owner, |it| {
+            it.min_by(|(a_id, a), (b_id, b)| a.total_cmp(b).then(a_id.cmp(b_id)))
+                .map(|(id, _)| *id)
+        })
     })
 }
 
