@@ -11,7 +11,8 @@ use tokio::time::timeout;
 const WAIT: Duration = Duration::from_secs(5);
 
 /// A device whose control server cannot be reached still learns its address and peers from
-/// the netmap it remembered, unless that netmap belongs to another node.
+/// the netmap it remembered, here one that came in two responses, unless that netmap belongs
+/// to another node.
 #[tokio::test]
 async fn starts_from_remembered_netmap_while_control_is_unreachable() {
     let dir = tempfile::tempdir().unwrap();
@@ -54,40 +55,52 @@ async fn starts_from_remembered_netmap_while_control_is_unreachable() {
 }
 
 async fn remember(cache: &Path, self_key: &NodePublicKey) {
-    let netmap = serde_json::json!({
-        "Node": {
-            "ID": 1,
-            "StableID": "self",
-            "Name": "phone.example.ts.net.",
-            "Key": self_key.to_string(),
-            "Addresses": ["100.64.0.1/32", "fd7a:115c:a1e0::1/128"],
-        },
-        "Peers": [{
-            "ID": 2,
-            "StableID": "peer",
-            "Name": "pi.example.ts.net.",
-            "Key": NodeKeyPair::random().public.to_string(),
-            "Addresses": ["100.64.0.2/32", "fd7a:115c:a1e0::2/128"],
-            "HomeDERP": 8,
-        }],
-        "DERPMap": {
-            "Regions": {
-                "8": {
-                    "RegionID": 8,
-                    "RegionCode": "lhr",
-                    "RegionName": "London",
-                    "Nodes": [{
-                        "Name": "8a",
+    let responses = [
+        serde_json::json!({
+            "Node": {
+                "ID": 1,
+                "StableID": "self",
+                "Name": "phone.example.ts.net.",
+                "Key": self_key.to_string(),
+                "Addresses": ["100.64.0.1/32", "fd7a:115c:a1e0::1/128"],
+            },
+            "DERPMap": {
+                "Regions": {
+                    "8": {
                         "RegionID": 8,
-                        "HostName": "derp.invalid",
-                    }],
+                        "RegionCode": "lhr",
+                        "RegionName": "London",
+                        "Nodes": [{
+                            "Name": "8a",
+                            "RegionID": 8,
+                            "HostName": "derp.invalid",
+                        }],
+                    },
                 },
             },
-        },
-        "ControlDialPlan": {
-            "Candidates": [{ "IP": "192.0.2.1", "DialTimeoutSec": 1.0 }],
-        },
-    });
+            "ControlDialPlan": {
+                "Candidates": [{ "IP": "192.0.2.1", "DialTimeoutSec": 1.0 }],
+            },
+        }),
+        serde_json::json!({
+            "Peers": [{
+                "ID": 2,
+                "StableID": "peer",
+                "Name": "pi.example.ts.net.",
+                "Key": NodeKeyPair::random().public.to_string(),
+                "Addresses": ["100.64.0.2/32", "fd7a:115c:a1e0::2/128"],
+                "HomeDERP": 8,
+            }],
+        }),
+    ];
 
-    tokio::fs::write(cache, netmap.to_string()).await.unwrap();
+    let remembered: Vec<u8> = responses
+        .iter()
+        .flat_map(|response| {
+            let json = response.to_string().into_bytes();
+            [(json.len() as u32).to_le_bytes().to_vec(), json].concat()
+        })
+        .collect();
+
+    tokio::fs::write(cache, remembered).await.unwrap();
 }

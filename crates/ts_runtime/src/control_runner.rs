@@ -2,7 +2,10 @@ use core::{
     net::{Ipv4Addr, Ipv6Addr},
     time::Duration,
 };
-use std::{path::PathBuf, sync::Arc};
+use std::{
+    path::{Path, PathBuf},
+    sync::Arc,
+};
 
 use futures::StreamExt;
 use kameo::{
@@ -14,7 +17,9 @@ use kameo::{
 };
 use ts_control::{
     ControlDialer, DialPlan, Endpoint, Error as ControlError, Node, RegistrationError, StateUpdate,
-    client::{HttpConn, handle_ping, map_stream_raw, parse_map_response, send_map_request},
+    client::{
+        HttpConn, PeerUpdate, handle_ping, map_stream_raw, parse_map_response, send_map_request,
+    },
 };
 use ts_keys::NodePublicKey;
 
@@ -34,6 +39,7 @@ pub struct ControlRunner {
     state: RegState,
 
     endpoints: Vec<Endpoint>,
+    opening: Opening,
 
     self_node: Option<Node>,
     pending_node_requests: Vec<PendingNodeRequest>,
@@ -90,7 +96,7 @@ pub struct Params {
     /// The [`Env`] for this actor.
     pub(crate) env: Env,
 
-    /// File that remembers the last full netmap, if any.
+    /// File that remembers the netmap from the start of the last map stream, if any.
     pub(crate) netmap_cache: Option<PathBuf>,
 }
 
@@ -112,21 +118,25 @@ struct AuthRequired(url::Url);
 struct RegisterResult(Result<HttpConn, RegistrationError>);
 
 /// The netmap remembered from an earlier run, used until control answers.
-struct CachedState(StateUpdate);
+struct CachedState(Vec<StateUpdate>);
 
 const DIAL_RETRY_DELAY: Duration = Duration::from_secs(1);
+
+/// How many netmap responses from the start of a map stream are remembered.
+const REMEMBERED_RESPONSES: usize = 16;
 
 impl kameo::Actor for ControlRunner {
     type Args = Params;
     type Error = ControlRunnerError;
 
     async fn on_start(params: Params, slf: ActorRef<Self>) -> Result<Self, Self::Error> {
-        if let Some(path) = &params.netmap_cache
-            && let Ok(json) = tokio::fs::read(path).await
-        {
-            match cached_state(&json, &params.env.keys.node_keys.public) {
-                Some(update) => drop(slf.tell(CachedState(update)).await),
-                None => tracing::warn!("ignoring the remembered netmap"),
+        if let Some(path) = &params.netmap_cache {
+            match tokio::fs::read(path).await {
+                Ok(bytes) => match cached_state(&bytes, &params.env.keys.node_keys.public) {
+                    Some(updates) => drop(slf.tell(CachedState(updates)).await),
+                    None => tracing::warn!("ignoring the remembered netmap"),
+                },
+                Err(e) => tracing::debug!(error = %e, "no remembered netmap"),
             }
         }
 
@@ -214,6 +224,7 @@ impl kameo::Actor for ControlRunner {
             },
             params,
             endpoints: Default::default(),
+            opening: Default::default(),
             self_node: None,
             pending_node_requests: Default::default(),
         })
@@ -434,16 +445,8 @@ impl Message<RegisterResult> for ControlRunner {
             .await
             .unwrap();
 
-        let cache = self.params.netmap_cache.clone();
-        let stream = map_stream_raw(reader).map(move |(update, json)| {
-            if let Some(path) = cache.as_ref().filter(|_| update.is_full()) {
-                tokio::spawn(remember(path.clone(), json));
-            }
-
-            Arc::new(update)
-        });
-
-        ctx.actor_ref().attach_stream(stream.boxed(), (), ());
+        ctx.actor_ref()
+            .attach_stream(map_stream_raw(reader).boxed(), (), ());
     }
 }
 
@@ -452,40 +455,111 @@ impl Message<CachedState> for ControlRunner {
 
     async fn handle(&mut self, msg: CachedState, _ctx: &mut Context<Self, Self::Reply>) {
         if self.self_node.is_none() {
-            tracing::debug!("starting from the remembered netmap");
-            self.apply(Arc::new(msg.0)).await;
+            tracing::debug!(
+                responses = msg.0.len(),
+                "starting from the remembered netmap"
+            );
+
+            for update in msg.0 {
+                self.apply(Arc::new(update)).await;
+            }
         }
     }
 }
 
-/// Turn a netmap response remembered from an earlier run into the state to start from.
-///
-/// Only a full netmap for the node with `node_key` is used, and without the parts that only
-/// made sense in the session it came from.
-fn cached_state(json: &[u8], node_key: &NodePublicKey) -> Option<StateUpdate> {
-    let mut update = parse_map_response(json)?;
-
-    if !update.is_full() || update.node.as_ref()?.node_key != *node_key {
-        return None;
-    }
-
-    update.ping = None;
-    update.dial_plan = None;
-    update.pop_browser_url = None;
-
-    Some(update)
+/// Which parts of a whole netmap a run of netmap responses has carried so far.
+#[derive(Default)]
+struct Parts {
+    node: bool,
+    derp: bool,
+    peers: bool,
 }
 
-async fn remember(path: PathBuf, json: Vec<u8>) {
+impl Parts {
+    fn add(&mut self, update: &StateUpdate) {
+        self.node |= update.node.is_some();
+        self.derp |= update.derp.is_some();
+        self.peers |= update.peer_update.is_some();
+    }
+
+    fn is_whole(&self) -> bool {
+        self.node && self.derp && self.peers
+    }
+}
+
+/// The netmap responses from the start of a map stream, in the form they are remembered in:
+/// each one as on the wire, its length and then its JSON.
+#[derive(Default)]
+struct Opening {
+    responses: usize,
+    bytes: Vec<u8>,
+    parts: Parts,
+}
+
+impl Opening {
+    /// Take in the next netmap response of the stream, returning what to remember now if
+    /// the response added to it and it makes up a whole netmap.
+    fn add(&mut self, update: &StateUpdate, json: &[u8]) -> Option<&[u8]> {
+        let changes_netmap = update.node.is_some()
+            || update.derp.is_some()
+            || update.peer_update.is_some()
+            || update.packetfilter.is_some();
+
+        if self.responses == REMEMBERED_RESPONSES || !changes_netmap {
+            return None;
+        }
+
+        self.responses += 1;
+        self.bytes
+            .extend_from_slice(&(json.len() as u32).to_le_bytes());
+        self.bytes.extend_from_slice(json);
+        self.parts.add(update);
+
+        self.parts.is_whole().then_some(&self.bytes)
+    }
+}
+
+/// Turn the netmap responses remembered from an earlier run into the state to start from.
+///
+/// They are only used if together they make up a whole netmap for the node with `node_key`,
+/// and without the parts that only made sense in the session they came from.
+fn cached_state(mut bytes: &[u8], node_key: &NodePublicKey) -> Option<Vec<StateUpdate>> {
+    let mut updates = Vec::new();
+    let mut parts = Parts::default();
+
+    while let Some((len, rest)) = bytes.split_first_chunk() {
+        let (json, rest) = rest.split_at_checked(u32::from_le_bytes(*len) as usize)?;
+        let mut update = parse_map_response(json)?;
+
+        if let Some(node) = &update.node
+            && node.node_key != *node_key
+        {
+            return None;
+        }
+
+        update.ping = None;
+        update.dial_plan = None;
+        update.pop_browser_url = None;
+
+        parts.add(&update);
+        updates.push(update);
+        bytes = rest;
+    }
+
+    parts.is_whole().then_some(updates)
+}
+
+async fn remember(path: &Path, bytes: &[u8]) {
     let partial = path.with_extension("partial");
 
     let written = async {
-        tokio::fs::write(&partial, json).await?;
-        tokio::fs::rename(&partial, &path).await
+        tokio::fs::write(&partial, bytes).await?;
+        tokio::fs::rename(&partial, path).await
     };
 
-    if let Err(e) = written.await {
-        tracing::warn!(error = %e, "remembering the netmap");
+    match written.await {
+        Ok(()) => tracing::debug!(bytes = bytes.len(), "netmap remembered"),
+        Err(e) => tracing::warn!(error = %e, "remembering the netmap"),
     }
 }
 
@@ -495,21 +569,21 @@ enum PendingNodeRequest {
     SelfNode(ReplySender<Option<Node>>),
 }
 
-impl Message<StreamMessage<Arc<StateUpdate>, (), ()>> for ControlRunner {
+impl Message<StreamMessage<(StateUpdate, Vec<u8>), (), ()>> for ControlRunner {
     type Reply = ();
 
     async fn handle(
         &mut self,
-        msg: StreamMessage<Arc<StateUpdate>, (), ()>,
+        msg: StreamMessage<(StateUpdate, Vec<u8>), (), ()>,
         ctx: &mut Context<Self, Self::Reply>,
     ) {
-        let msg = match msg {
+        let (msg, json) = match msg {
             StreamMessage::Started(_) => {
                 tracing::trace!("started listening to state updates");
                 return;
             }
 
-            StreamMessage::Next(msg) => msg,
+            StreamMessage::Next((msg, json)) => (Arc::new(msg), json),
 
             StreamMessage::Finished(_) => {
                 tracing::error!("state update stream terminated");
@@ -517,6 +591,18 @@ impl Message<StreamMessage<Arc<StateUpdate>, (), ()>> for ControlRunner {
                 return;
             }
         };
+
+        tracing::debug!(
+            bytes = json.len(),
+            node = msg.node.is_some(),
+            derp = msg.derp.is_some(),
+            peers = ?msg.peer_update.as_ref().map(|peers| match peers {
+                PeerUpdate::Full(nodes) => ("full", nodes.len()),
+                PeerUpdate::Delta { upsert, .. } => ("delta", upsert.len()),
+            }),
+            filter = msg.packetfilter.is_some(),
+            "netmap update"
+        );
 
         if let RegState::Registered(conn) = &self.state {
             let _ = handle_ping(&msg, &self.params.config.server_url, conn).await;
@@ -539,7 +625,13 @@ impl Message<StreamMessage<Arc<StateUpdate>, (), ()>> for ControlRunner {
             tracing::trace!(new_dial_plan = ?dial_plan);
         }
 
-        self.apply(msg).await;
+        self.apply(msg.clone()).await;
+
+        if let Some(path) = &self.params.netmap_cache
+            && let Some(bytes) = self.opening.add(&msg, &json)
+        {
+            remember(path, bytes).await;
+        }
     }
 }
 
@@ -651,5 +743,52 @@ impl DialerActor {
     #[message]
     fn update_dial_plan(&mut self, dial_plan: DialPlan) -> bool {
         self.dialer.update_dial_plan(&dial_plan)
+    }
+}
+
+#[cfg(test)]
+mod test {
+    use ts_keys::NodeKeyPair;
+
+    use super::*;
+
+    /// A netmap that control sends in several responses is remembered once it is whole, and
+    /// only the node it was sent to starts from it.
+    #[test]
+    fn netmap_in_several_responses_is_remembered() {
+        let key = NodeKeyPair::random().public;
+        let responses = [
+            format!(
+                r#"{{"Node":{{"ID":1,"StableID":"self","Name":"phone.example.ts.net.","Key":"{key}","Addresses":["100.64.0.1/32","fd7a:115c:a1e0::1/128"]}},"DERPMap":{{"Regions":{{}}}}}}"#
+            ),
+            r#"{"KeepAlive":true}"#.to_owned(),
+            r#"{"Peers":[]}"#.to_owned(),
+            r#"{"OnlineChange":{"2":true}}"#.to_owned(),
+        ];
+
+        let mut opening = Opening::default();
+        let remembered: Vec<_> = responses
+            .iter()
+            .map(|json| {
+                let update = parse_map_response(json.as_bytes()).unwrap();
+                opening.add(&update, json.as_bytes()).map(<[u8]>::to_vec)
+            })
+            .collect();
+
+        assert_eq!(
+            remembered.iter().map(Option::is_some).collect::<Vec<_>>(),
+            [false, false, true, true]
+        );
+
+        let whole = remembered[2].as_ref().unwrap();
+        assert_eq!(cached_state(whole, &key).unwrap().len(), 2);
+        assert_eq!(
+            cached_state(remembered[3].as_ref().unwrap(), &key)
+                .unwrap()
+                .len(),
+            3
+        );
+        assert!(cached_state(whole, &NodeKeyPair::random().public).is_none());
+        assert!(cached_state(&whole[..whole.len() - 1], &key).is_none());
     }
 }

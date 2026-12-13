@@ -101,16 +101,6 @@ pub struct StateUpdate {
     pub dial_plan: Option<DialPlan>,
 }
 
-impl StateUpdate {
-    /// Report whether this update carries the whole netmap (self node, every peer and the
-    /// derp map) rather than a change to an earlier one.
-    pub fn is_full(&self) -> bool {
-        self.node.is_some()
-            && self.derp.is_some()
-            && matches!(self.peer_update, Some(PeerUpdate::Full(_)))
-    }
-}
-
 /// Read a stream of netmap responses from `reader`, converting them into `StateUpdate`s.
 pub fn map_stream(reader: impl AsyncRead + Unpin) -> impl Stream<Item = StateUpdate> {
     map_stream_raw(reader).map(|(update, _)| update)
