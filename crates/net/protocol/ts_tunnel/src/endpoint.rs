@@ -370,6 +370,11 @@ impl Endpoint {
         }
     }
 
+    /// Report whether the given peer has been added and not removed since.
+    pub fn has_peer(&self, peer: PeerId) -> bool {
+        self.peers.contains_key(&peer)
+    }
+
     /// Remove the given peer.
     ///
     /// Returns whether the peer in question existed.

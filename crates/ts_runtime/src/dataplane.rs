@@ -1,5 +1,6 @@
 use std::{
     fmt::{Debug, Formatter},
+    net::IpAddr,
     sync::Arc,
 };
 
@@ -7,6 +8,8 @@ use futures_util::StreamExt;
 use kameo::{
     actor::{ActorRef, Spawn},
     message::{Context, Message, StreamMessage},
+    prelude::ReplySender,
+    reply::DelegatedReply,
 };
 use ts_dataplane::async_tokio::{
     ActivePeers, DiscoBatch, FromOverlay, FromUnderlay, Rx, StunBatch, ToOverlay, ToUnderlay, Tx,
@@ -30,6 +33,7 @@ const KV_OWNER: ts_kv_store::Owner = ts_kv_store::Owner("dataplane");
 pub struct DataplaneActor {
     dataplane: Arc<ts_dataplane::async_tokio::DataPlane>,
     env: Env,
+    awaiting_route: Vec<(IpAddr, ReplySender<()>)>,
 }
 
 #[kameo::messages]
@@ -59,6 +63,33 @@ impl DataplaneActor {
         self.dataplane
             .send_underlay(underlay_id, endpoint, bufs)
             .await
+    }
+}
+
+/// Wait until packets for an address can be sent to the peer that has it, which takes the
+/// peer and a way to reach it to be known.
+pub struct WaitForRoute {
+    /// The address the packets are for.
+    pub addr: IpAddr,
+}
+
+impl Message<WaitForRoute> for DataplaneActor {
+    type Reply = DelegatedReply<()>;
+
+    async fn handle(
+        &mut self,
+        msg: WaitForRoute,
+        ctx: &mut Context<Self, Self::Reply>,
+    ) -> Self::Reply {
+        if self.dataplane.inner().await.can_send_to(msg.addr) {
+            return ctx.reply(());
+        }
+
+        let (deleg, replier) = ctx.reply_sender();
+        self.awaiting_route
+            .extend(replier.map(|replier| (msg.addr, replier)));
+
+        deleg
     }
 }
 
@@ -139,7 +170,11 @@ impl kameo::Actor for DataplaneActor {
         tracing::trace!("dataplane running");
         env.register(None, &slf).await?;
 
-        Ok(Self { dataplane, env })
+        Ok(Self {
+            dataplane,
+            env,
+            awaiting_route: Default::default(),
+        })
     }
 }
 
@@ -266,10 +301,14 @@ impl Message<PeerRouteUpdate> for DataplaneActor {
     async fn handle(&mut self, msg: PeerRouteUpdate, _ctx: &mut Context<Self, Self::Reply>) {
         tracing::trace!("applying peer route update");
 
-        let dp = &mut *self.dataplane.inner().await;
-        dp.or_out.swap(msg.inner.overlay_out_routes.clone());
+        {
+            let dp = &mut *self.dataplane.inner().await;
+            dp.or_out.swap(msg.inner.overlay_out_routes.clone());
 
-        dp.ur_out.table = msg.inner.underlay_routes.clone();
+            dp.ur_out.table = msg.inner.underlay_routes.clone();
+        }
+
+        self.answer_awaiting_route().await;
     }
 }
 
@@ -337,5 +376,67 @@ impl Message<Arc<PeerState>> for DataplaneActor {
         }
 
         tracing::trace!("applied new peer state");
+
+        self.answer_awaiting_route().await;
+    }
+}
+
+impl DataplaneActor {
+    /// Answer the [`WaitForRoute`] requests whose address can be sent to by now.
+    async fn answer_awaiting_route(&mut self) {
+        let dp = self.dataplane.inner().await;
+
+        for (_, replier) in self
+            .awaiting_route
+            .extract_if(.., |(addr, _)| dp.can_send_to(*addr))
+        {
+            replier.send(());
+        }
+    }
+}
+
+#[cfg(test)]
+mod test {
+    use core::time::Duration;
+
+    use ts_bart::RoutingTable;
+    use ts_dataplane::overlay_router::outbound::RouteAction;
+    use ts_keys::{NodeState, PersistState};
+    use ts_transport::OverlayTransportId;
+
+    use super::*;
+    use crate::route_updater::PeerRoutesInner;
+
+    /// A wait for a route is answered when a route for the address arrives, and not before.
+    #[tokio::test]
+    async fn wait_for_route_is_answered_when_the_route_arrives() {
+        let env = Env::new(NodeState::from(&PersistState::default()), None);
+        let dataplane = DataplaneActor::spawn(env);
+        let addr = "100.64.0.2".parse().unwrap();
+
+        let waiting = tokio::spawn({
+            let dataplane = dataplane.clone();
+            async move { dataplane.ask(WaitForRoute { addr }).await }
+        });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(!waiting.is_finished());
+
+        let mut routes = PeerRoutesInner::default();
+        routes.overlay_out_routes.insert(
+            "100.64.0.2/32".parse().unwrap(),
+            RouteAction::Loopback(OverlayTransportId(1)),
+        );
+        dataplane
+            .tell(PeerRouteUpdate {
+                inner: Arc::new(routes),
+            })
+            .await
+            .unwrap();
+
+        tokio::time::timeout(Duration::from_secs(5), waiting)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
     }
 }

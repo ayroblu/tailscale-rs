@@ -1,6 +1,6 @@
 //! Outbound overlay routing, for originating from the local device.
 
-use std::collections::HashMap;
+use std::{collections::HashMap, net::IpAddr};
 
 use itertools::Itertools;
 use ts_bart::{RoutingTable, Table};
@@ -74,6 +74,11 @@ impl Router {
         }
 
         ret
+    }
+
+    /// Returns what the router does with packets for `addr`, if it has a route for them.
+    pub fn lookup(&self, addr: IpAddr) -> Option<&RouteAction> {
+        self.table.lookup(addr)
     }
 
     /// Replaces the router's current routes with the provided ones.

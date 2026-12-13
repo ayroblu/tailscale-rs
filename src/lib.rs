@@ -275,11 +275,20 @@ impl Device {
     }
 
     /// Connect to a TCP socket at the remote address.
+    ///
+    /// The connection attempt starts once this node knows the peer that has the remote address
+    /// and a way to reach it, so that its first packet is not lost; until then, such as for an
+    /// address that no peer has, the future remains pending.
     pub async fn tcp_connect(&self, remote: SocketAddr) -> Result<netstack::TcpStream, Error> {
         let ip: IpAddr = match remote.is_ipv4() {
             true => self.ipv4_addr().await?.into(),
             false => self.ipv6_addr().await?.into(),
         };
+
+        self.runtime
+            .ask(ts_runtime::WaitForRoute { addr: remote.ip() })
+            .await
+            .map_err(ts_runtime::Error::from)?;
 
         // TODO(npry): collision checking
         let ephemeral_port = rand::random_range(49152..=u16::MAX);

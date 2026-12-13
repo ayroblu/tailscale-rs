@@ -179,6 +179,7 @@ macro_rules! forward {
 }
 
 forward!(NetstackActor, netstack_actor::GetChannel);
+forward!(DataplaneActor, dataplane::WaitForRoute);
 forward!(
     ControlRunner,
     control_runner::Ipv4,

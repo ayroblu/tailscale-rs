@@ -4,6 +4,7 @@ extern crate ts_disco_protocol as disco;
 
 use std::{
     collections::HashMap,
+    net::IpAddr,
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -81,6 +82,19 @@ impl DataPlane {
             active_peers: Default::default(),
             wg_next: None,
             peer_gc_next: None,
+        }
+    }
+
+    /// Report whether a packet for `addr` would be sent on rather than dropped for want of a
+    /// route to its peer.
+    pub fn can_send_to(&self, addr: IpAddr) -> bool {
+        match self.or_out.lookup(addr) {
+            Some(overlay_router::outbound::RouteAction::Wireguard(peer)) => {
+                self.ur_out.table.contains_key(peer)
+                    && self.wireguard.has_peer(ts_tunnel::PeerId(peer.0))
+            }
+            Some(_) => true,
+            None => false,
         }
     }
 
@@ -392,4 +406,42 @@ pub struct InboundResult {
 
     /// STUN packets to be handled externally.
     pub stun: Vec<PacketMut>,
+}
+
+#[cfg(test)]
+mod test {
+    use ts_transport::{DynEndpoint, UnderlayTransportId};
+
+    use super::*;
+
+    /// Packets for a peer's address can be sent once the address is routed to the peer, the
+    /// peer has a path to it and the peer is set up for wireguard.
+    #[test]
+    fn can_send_once_peer_is_fully_known() {
+        let addr: IpAddr = "100.64.0.2".parse().unwrap();
+        let peer_key = NodeKeyPair::random().public;
+        let mut dataplane = DataPlane::new(NodeKeyPair::random());
+        assert!(!dataplane.can_send_to(addr));
+
+        let mut routes = ts_bart::Table::default();
+        routes.insert(
+            "100.64.0.2/32".parse().unwrap(),
+            overlay_router::outbound::RouteAction::Wireguard(PeerId(1)),
+        );
+        dataplane.or_out.swap(routes);
+        assert!(!dataplane.can_send_to(addr));
+
+        dataplane.ur_out.table.insert(
+            PeerId(1),
+            (UnderlayTransportId(1), DynEndpoint::derp(peer_key)),
+        );
+        assert!(!dataplane.can_send_to(addr));
+
+        dataplane.wireguard.upsert_peer(ts_tunnel::PeerConfig::new(
+            ts_tunnel::PeerId(1),
+            peer_key,
+            [0; 32],
+        ));
+        assert!(dataplane.can_send_to(addr));
+    }
 }
