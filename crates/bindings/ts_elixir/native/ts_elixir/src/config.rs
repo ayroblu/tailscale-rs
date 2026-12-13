@@ -91,6 +91,7 @@ impl TryFrom<Keystate> for tailscale::keys::PersistState {
             machine_key,
             node_key,
             network_lock_key,
+            disco_key: None,
         })
     }
 }

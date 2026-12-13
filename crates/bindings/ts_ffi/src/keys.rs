@@ -36,6 +36,7 @@ impl From<&persisted_key_state> for ts_keys::PersistState {
             machine_key: Export::from_bytes(value.machine_private_key.0),
             network_lock_key: Export::from_bytes(value.network_lock_private_key.0),
             node_key: Export::from_bytes(value.node_private_key.0),
+            disco_key: None,
         }
     }
 }

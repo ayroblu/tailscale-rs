@@ -155,6 +155,24 @@ pub async fn load_key_file(
     Ok(key_file.key_state)
 }
 
+/// Write key state to a path on the filesystem, replacing what is there.
+///
+/// Use this after changing key state that came from [`load_key_file`], for example to set
+/// [`PersistState::disco_key`]. The same ownership and permission rules apply as for
+/// [`load_key_file`].
+pub async fn save_key_file(
+    p: impl AsRef<Path>,
+    key_state: &PersistState,
+) -> Result<(), crate::Error> {
+    try_write(
+        p,
+        &KeyFile {
+            key_state: key_state.clone(),
+        },
+    )
+    .await
+}
+
 #[derive(serde::Deserialize, serde::Serialize, Default)]
 struct KeyFile {
     key_state: PersistState,
@@ -392,5 +410,28 @@ mod test {
             loaded.key_state.network_lock_key.as_bytes(),
             state.key_state.network_lock_key.as_bytes()
         );
+    }
+
+    #[tokio::test]
+    async fn disco_key_is_kept_once_saved() {
+        use ts_keys::{DiscoKeyPair, ExportableKey, NodeState};
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("keys.json");
+        let disco = |state: &PersistState| NodeState::from(state).disco_keys.public;
+
+        let mut state = load_key_file(&path, BadFormatBehavior::Error)
+            .await
+            .unwrap();
+        assert_ne!(disco(&state), disco(&state));
+
+        state.disco_key = Some(DiscoKeyPair::random().export());
+        save_key_file(&path, &state).await.unwrap();
+
+        let loaded = load_key_file(&path, BadFormatBehavior::Error)
+            .await
+            .unwrap();
+        assert_eq!(disco(&loaded), disco(&state));
+        assert_eq!(loaded.node_key.as_bytes(), state.node_key.as_bytes());
     }
 }

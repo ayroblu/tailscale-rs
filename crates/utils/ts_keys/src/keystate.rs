@@ -4,8 +4,8 @@ use crate::{DiscoKeyPair, Export, ExportableKey, MachineKeyPair, NetworkLockKeyP
 
 /// The portion of the key state that should be retained between runs of the same device.
 ///
-/// Disco keys are ephemeral and should be generated anew each time a device runs, so are
-/// excluded from this state.
+/// Disco keys are ephemeral unless [`PersistState::disco_key`] is set: without it a new one
+/// is generated each time a device runs.
 #[derive(Clone, Debug)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct PersistState {
@@ -17,6 +17,16 @@ pub struct PersistState {
 
     /// The [`crate::NodePrivateKey`] for this Tailnet peer.
     pub node_key: Export<NodeKeyPair>,
+
+    /// The [`DiscoKeyPair`] to reuse between runs, if any.
+    ///
+    /// Peers treat a changed disco key as a restart of this node and drop their session with
+    /// it. Keeping the key lets a node that restarts often resume without that reset.
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    pub disco_key: Option<Export<DiscoKeyPair>>,
 }
 
 impl From<&NodeState> for PersistState {
@@ -25,6 +35,7 @@ impl From<&NodeState> for PersistState {
             node_key: value.node_keys.export(),
             machine_key: value.machine_keys.export(),
             network_lock_key: value.network_lock_keys.export(),
+            disco_key: None,
         }
     }
 }
@@ -41,6 +52,7 @@ impl Default for PersistState {
             machine_key: MachineKeyPair::random().export(),
             network_lock_key: NetworkLockKeyPair::random().export(),
             node_key: NodeKeyPair::random().export(),
+            disco_key: None,
         }
     }
 }
@@ -95,7 +107,10 @@ impl NodeState {
 impl From<&PersistState> for NodeState {
     fn from(value: &PersistState) -> Self {
         Self {
-            disco_keys: DiscoKeyPair::random(),
+            disco_keys: value
+                .disco_key
+                .as_ref()
+                .map_or_else(DiscoKeyPair::random, Export::import),
             node_keys: value.node_key.import(),
             machine_keys: value.machine_key.import(),
             network_lock_keys: value.network_lock_key.import(),
