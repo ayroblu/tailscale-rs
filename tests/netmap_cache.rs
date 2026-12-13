@@ -11,8 +11,8 @@ use tokio::time::timeout;
 const WAIT: Duration = Duration::from_secs(5);
 
 /// A device whose control server cannot be reached still learns its address and peers from
-/// the netmap it remembered, here one that came in two responses, unless that netmap belongs
-/// to another node.
+/// the netmap it remembered, here one whose peers came as a change in a second response,
+/// unless that netmap belongs to another node.
 #[tokio::test]
 async fn starts_from_remembered_netmap_while_control_is_unreachable() {
     let dir = tempfile::tempdir().unwrap();
@@ -83,7 +83,7 @@ async fn remember(cache: &Path, self_key: &NodePublicKey) {
             },
         }),
         serde_json::json!({
-            "Peers": [{
+            "PeersChanged": [{
                 "ID": 2,
                 "StableID": "peer",
                 "Name": "pi.example.ts.net.",

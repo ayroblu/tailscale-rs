@@ -748,26 +748,51 @@ impl DialerActor {
 
 #[cfg(test)]
 mod test {
-    use ts_keys::NodeKeyPair;
+    use ts_keys::{NodeKeyPair, NodeState, PersistState};
 
     use super::*;
+
+    /// What the control server sends is remembered as it arrives, and the next run, which
+    /// cannot reach the control server, starts from it.
+    #[tokio::test]
+    async fn next_run_starts_from_what_control_sent() {
+        let keys = PersistState::default();
+        let cache = std::env::temp_dir().join(format!("netmap-test-{}", std::process::id()));
+        let start = || {
+            ControlRunner::spawn(Params {
+                config: ts_control::Config {
+                    server_url: "http://127.0.0.1:1".parse().unwrap(),
+                    ..Default::default()
+                },
+                auth_key: None,
+                env: Env::new(NodeState::from(&keys), None),
+                netmap_cache: Some(cache.clone()),
+            })
+        };
+
+        let sent: Vec<u8> = responses(&NodeState::from(&keys).node_keys.public)
+            .iter()
+            .flat_map(|json| [&(json.len() as u32).to_le_bytes(), json.as_bytes()].concat())
+            .collect();
+
+        let first = start();
+        first.attach_stream(map_stream_raw(std::io::Cursor::new(sent)).boxed(), (), ());
+        first.wait_for_shutdown().await;
+
+        let address = tokio::time::timeout(Duration::from_secs(5), start().ask(Ipv4)).await;
+        tokio::fs::remove_file(&cache).await.unwrap();
+
+        assert_eq!(address.unwrap().unwrap(), "100.64.0.1".parse().ok());
+    }
 
     /// A netmap that control sends in several responses is remembered once it is whole, and
     /// only the node it was sent to starts from it.
     #[test]
     fn netmap_in_several_responses_is_remembered() {
         let key = NodeKeyPair::random().public;
-        let responses = [
-            format!(
-                r#"{{"Node":{{"ID":1,"StableID":"self","Name":"phone.example.ts.net.","Key":"{key}","Addresses":["100.64.0.1/32","fd7a:115c:a1e0::1/128"]}},"DERPMap":{{"Regions":{{}}}}}}"#
-            ),
-            r#"{"KeepAlive":true}"#.to_owned(),
-            r#"{"Peers":[]}"#.to_owned(),
-            r#"{"OnlineChange":{"2":true}}"#.to_owned(),
-        ];
 
         let mut opening = Opening::default();
-        let remembered: Vec<_> = responses
+        let remembered: Vec<_> = responses(&key)
             .iter()
             .map(|json| {
                 let update = parse_map_response(json.as_bytes()).unwrap();
@@ -790,5 +815,21 @@ mod test {
         );
         assert!(cached_state(whole, &NodeKeyPair::random().public).is_none());
         assert!(cached_state(&whole[..whole.len() - 1], &key).is_none());
+    }
+
+    /// Netmap responses as a control server sends them at the start of a map stream, with the
+    /// peers arriving as a change after the node itself.
+    fn responses(key: &NodePublicKey) -> [String; 4] {
+        [
+            format!(
+                r#"{{"Node":{{"ID":1,"StableID":"self","Name":"phone.example.ts.net.","Key":"{key}","Addresses":["100.64.0.1/32","fd7a:115c:a1e0::1/128"]}},"DERPMap":{{"Regions":{{}}}}}}"#
+            ),
+            r#"{"KeepAlive":true}"#.to_owned(),
+            format!(
+                r#"{{"PeersChanged":[{{"ID":2,"StableID":"peer","Name":"pi.example.ts.net.","Key":"{}","Addresses":["100.64.0.2/32","fd7a:115c:a1e0::2/128"],"HomeDERP":8}}]}}"#,
+                NodeKeyPair::random().public
+            ),
+            r#"{"OnlineChange":{"2":true}}"#.to_owned(),
+        ]
     }
 }
