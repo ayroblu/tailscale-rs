@@ -227,9 +227,18 @@ impl Runner {
     async fn run(&mut self) -> Result<(), ts_derp::Error> {
         loop {
             let pending = self.wait_for_activity().await;
+            if self.is_orphaned() {
+                return Ok(());
+            }
             let transport = self.connect(pending).await?;
             self.run_transport(transport).await?;
         }
+    }
+
+    /// Whether the actor that owns this runner is gone, so nothing can change the home state
+    /// any more.
+    fn is_orphaned(&self) -> bool {
+        self.home_derp_rx.has_changed().is_err()
     }
 
     #[tracing::instrument(skip_all, level = "trace")]
@@ -240,7 +249,10 @@ impl Runner {
 
         while !*self.home_derp_rx.borrow_and_update() {
             tokio::select! {
-                _ = self.home_derp_rx.changed() => {
+                changed = self.home_derp_rx.changed() => {
+                    if changed.is_err() {
+                        return None;
+                    }
                     tracing::trace!(is_home_derp = *self.home_derp_rx.borrow());
                 },
 
@@ -322,7 +334,10 @@ impl Runner {
                     }
                 },
 
-                _ = self.home_derp_rx.changed() => {
+                changed = self.home_derp_rx.changed() => {
+                    if changed.is_err() {
+                        return Ok(());
+                    }
                     tracing::trace!(is_home_derp = *self.home_derp_rx.borrow());
                 },
             }
@@ -334,5 +349,73 @@ async fn option_timeout(duration: Option<Instant>) {
     match duration {
         Some(dur) => tokio::time::sleep_until(dur.into()).await,
         None => core::future::pending().await,
+    }
+}
+
+#[cfg(test)]
+mod test {
+    use core::num::NonZeroU32;
+
+    use tokio::sync::mpsc;
+    use ts_transport::BatchSendIter;
+
+    use super::*;
+
+    struct Idle;
+
+    impl UnderlayTransport for Idle {
+        type Error = ts_derp::Error;
+
+        async fn send(&self, _: impl BatchSendIter) -> Result<(), Self::Error> {
+            Ok(())
+        }
+
+        async fn recv(&self) -> impl BatchRecvIter<Error = Self::Error> {
+            core::future::pending::<[Result<(DynEndpoint, [PacketMut; 1]), Self::Error>; 0]>().await
+        }
+    }
+
+    /// A runner ends once the actor that owns it is gone, both while it waits for a reason to
+    /// connect and while it serves a connection.
+    #[tokio::test]
+    async fn runner_ends_once_its_actor_is_gone() {
+        for is_home in [false, true] {
+            let (home_derp_tx, home_derp_rx) = watch::channel(is_home);
+            let (to_dataplane, _from_underlay) = mpsc::unbounded_channel();
+            let (_to_underlay, from_dataplane) = mpsc::unbounded_channel();
+            let mut runner = Runner {
+                region_id: RegionId(NonZeroU32::new(8).unwrap()),
+                region: DerpRegion {
+                    info: ts_derp::RegionInfo {
+                        name: "test".into(),
+                        code: "tst".into(),
+                        no_measure_no_home: false,
+                    },
+                    servers: vec![],
+                },
+                transport_id: UnderlayTransportId(1),
+                home_derp_rx,
+                to_dataplane,
+                from_dataplane: Arc::new(Mutex::new(from_dataplane)),
+                keys: NodeKeyPair::random(),
+            };
+
+            let running = tokio::spawn(async move {
+                if is_home {
+                    runner.run_transport(Idle).await
+                } else {
+                    runner.run().await
+                }
+            });
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            assert!(!running.is_finished());
+
+            drop(home_derp_tx);
+            tokio::time::timeout(Duration::from_secs(5), running)
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+        }
     }
 }
